@@ -10,6 +10,7 @@ package browser
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand"
@@ -176,7 +177,22 @@ func Launch(cfg *config.Config) (*Session, error) {
 		Set("fingerprint", strconv.Itoa(seed)).
 		Set("fingerprint-platform", cfg.Platform)
 	if cfg.WindowSize != "" {
-		l.Set("window-size", cfg.WindowSize)
+		if w, h, ok := parseWindowSize(cfg.WindowSize); ok {
+			l.Set("window-size", fmt.Sprintf("%d,%d", w, h))
+			if cfg.Headless {
+				// Stock headless Chromium defaults its virtual display
+				// (HeadlessScreen) to 800x600 even when --window-size is
+				// larger, producing an inconsistent screen < window
+				// fingerprint (e.g. 800x600 screen vs 1280x800 outer).
+				// Align the headless display via --screen-info={WxH} at
+				// launch time rather than CDP Emulation so screen ==
+				// window outer without conflicting with NoDefaultDevice
+				// or seed-derived fingerprint profiles.
+				l.Set("screen-info", fmt.Sprintf("{%dx%d}", w, h))
+			}
+		} else {
+			l.Set("window-size", cfg.WindowSize)
+		}
 	}
 	if cfg.Proxy != "" {
 		l.Proxy(cfg.Proxy)
@@ -234,7 +250,99 @@ func (s *Session) NewPage() (*rod.Page, error) {
 		return nil, err
 	}
 	s.Page = page
+	s.ensureScreenFitsWindow(page)
 	return page, nil
+}
+
+// parseWindowSize parses "W,H" or "WxH" into positive dimensions.
+func parseWindowSize(spec string) (int, int, bool) {
+	s := strings.TrimSpace(spec)
+	if s == "" {
+		return 0, 0, false
+	}
+	sep := ","
+	if !strings.Contains(s, ",") {
+		if strings.Contains(s, "x") {
+			sep = "x"
+		} else if strings.Contains(s, "X") {
+			sep = "X"
+		} else {
+			return 0, 0, false
+		}
+	}
+	parts := strings.Split(s, sep)
+	if len(parts) != 2 {
+		return 0, 0, false
+	}
+	w, err1 := strconv.Atoi(strings.TrimSpace(parts[0]))
+	h, err2 := strconv.Atoi(strings.TrimSpace(parts[1]))
+	if err1 != nil || err2 != nil || w <= 0 || h <= 0 {
+		return 0, 0, false
+	}
+	return w, h, true
+}
+
+// ensureScreenFitsWindow is a defensive fallback for older Chromium
+// binaries (< 135) that do not recognize --screen-info. On Chromium >=
+// 135, --screen-info already aligns screen with window_size so this is
+// a no-op and CDP Emulation is never invoked.
+func (s *Session) ensureScreenFitsWindow(page *rod.Page) {
+	if s.Cfg == nil || !s.Cfg.Headless {
+		return
+	}
+	targetW, targetH, ok := parseWindowSize(s.Cfg.WindowSize)
+	if !ok {
+		return
+	}
+	p := page.Timeout(extractTimeout)
+	raw, err := evalStr(p, `() => JSON.stringify({
+		sw: screen.width, sh: screen.height,
+		ow: window.outerWidth, oh: window.outerHeight,
+		iw: window.innerWidth, ih: window.innerHeight,
+		dpr: window.devicePixelRatio || 1
+	})`)
+	if err != nil {
+		return
+	}
+	var m struct {
+		SW  int     `json:"sw"`
+		SH  int     `json:"sh"`
+		OW  int     `json:"ow"`
+		OH  int     `json:"oh"`
+		IW  int     `json:"iw"`
+		IH  int     `json:"ih"`
+		DPR float64 `json:"dpr"`
+	}
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		return
+	}
+	needW := max(m.OW, m.IW)
+	needH := max(m.OH, m.IH)
+	if m.SW >= needW && m.SH >= needH {
+		return
+	}
+	scrW := max(targetW, needW)
+	scrH := max(targetH, needH)
+	vpW := m.IW
+	if vpW <= 0 {
+		vpW = scrW
+	}
+	vpH := m.IH
+	if vpH <= 0 {
+		vpH = scrH
+	}
+	dpr := m.DPR
+	if dpr <= 0 {
+		dpr = 1
+	}
+	_ = proto.EmulationSetDeviceMetricsOverride{
+		Width:             vpW,
+		Height:            vpH,
+		DeviceScaleFactor: dpr,
+		Mobile:            false,
+		ScreenWidth:       &scrW,
+		ScreenHeight:      &scrH,
+	}.Call(p)
 }
 
 const (
