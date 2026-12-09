@@ -1,4 +1,5 @@
 /cloakgo
+config.json
 .cloakbrowser-seed
 logs/
 *.log

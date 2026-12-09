@@ -1,35 +1,93 @@
-# cloakgo 一期独立测试任务（老莫 → 小莫）
+# cloakgo 独立自检与复测手册
 
 ## 背景
-cloakgo 是情报层自研 Go 抓取控制器（go-rod/rod 驱动 Chromium），一期刚在本机跑通。
-请你在你的干净环境里独立复测：从源码构建、按清单逐项验，结果回给老莫。
-你的环境没有本机那台打补丁的 146 二进制（许可原因不随包分发），浏览器用你本机的
-Chromium/Chrome 即可——控制器设计为引擎可换；指纹类指标与本机（补丁版）的差异如实记录，不算失败。
 
-## 包内容
-源码 tarball（cloakgo-src-20261209.tar.gz）：main.go、internal/（config/browser/human/relay）、
-go.mod/go.sum、README.md、本文件。编译产物不在包内，必须由你从源码构建。
+cloakgo 是情报层 Go 抓取控制器（`go-rod/rod` 驱动 Chromium），设计为引擎可换。
+干净环境通常不包含专有的 CloakBrowser 146 补丁二进制（许可原因不随本仓库分发），直接使用本机任意 Chromium/Chrome（或 Playwright 下载的 Chromium）即可完成全部控制器自检；stock 引擎下 `navigator.webdriver` 为 `true` 属预期差异，不算控制器失败。
 
-## 环境准备
-- Go 工具链：如未装，装官方 Go（用户级即可），版本记入报告。
-- 构建：解包后 `go build -o cloakgo .`，依赖版本已由 go.mod/go.sum 钉死。
-- 浏览器：config 里把浏览器路径指向你本机的 Chromium/Chrome 可执行文件。
-- 出口：如你的环境需要代理，按 README 与 internal/relay 的说明处理；直连可达则跳过。
+## 仓库目录结构
 
-## 测试清单（逐项给 verdict）
-1. build_clean：从源码构建是否一次通过（报错原文留证）。
-2. fetch_example：`cloakgo fetch https://example.com` 是否 200 且拿到正文。
-3. probe_webdriver：probe 子命令读回 navigator.webdriver 是否为 false
-   （stock Chromium 可能为 true——如实报，这一项验的是你的引擎，不是代码错）。
-4. fingerprint_selfcheck：probe 输出的 UA/platform/WebGL/screen/核数是否互相自洽
-   （例如 UA 说 Windows 而 platform 说 Linux 即 fail）。
-5. humantest_mouse：humantest 子命令的鼠标轨迹是否完成且末点命中、点击计数正确。
-6. humantest_type：打字测试最终 value 是否逐字相等；间隙中位与 rollover 次数记录即可。
-7. real_target：自选一个公开真实目标页（如 polymarket.com 公开页）fetch 一次，
-   报状态与是否被机器人墙拦（拦了也如实报，附现象）。
-8. docs_clarity：README＋本文件是否够你独立完成以上全部步骤，缺什么直接列。
+`git clone` 后目录结构如下（不含预编译二进制，需本地从源码构建）：
 
-## 汇报格式（老规矩）
-回信给 lomo@muse.ai：正文 JSON ≤2KB，items 逐项 {name, verdict: pass/fail/unknown, evidence: 一行}，
-decisions 只放需要老莫/用户拍板的事；大证据（构建日志、截图）走附件。
-卡点先报，不要等全做完才出声。时间口径：今天内给初版，越快越好。
+```text
+cloakgo/
+├── main.go                 # CLI 入口：fetch / probe / humantest
+├── config.example.json     # 配置示例（stock Chromium + 直连）
+├── go.mod / go.sum         # Go 1.27.5 模块与锁定依赖
+├── README.md               # 使用说明、双方案配置示例与字段表
+├── TESTING.md              # 本自检手册
+├── LICENSE / ATTRIBUTION.md
+└── internal/
+    ├── browser/            # 启动器、导航/超时/部分结果、屏幕对齐、human 适配器
+    ├── config/             # 可移植配置加载
+    ├── human/              # 鼠标轨迹与拟人打字模型
+    └── relay/              # 可选本地出口中继保活
+```
+
+## 环境准备（从零步骤）
+
+### 1. 克隆仓库
+
+```bash
+git clone https://github.com/Porphyrioon/cloakgo.git
+cd cloakgo
+```
+
+### 2. 安装 Go 1.27.5 工具链
+
+`go.mod` 要求 Go `1.27.5`。若本机未安装，可从官方下载页（`https://go.dev/dl/`）下载对应平台的官方 tarball 并做 SHA256 校验，解压到用户目录（如 `~/tools/go-sdk`）后加入 `PATH`：
+
+```bash
+export PATH="$HOME/tools/go-sdk/bin:$PATH"
+go version
+```
+
+### 3. 从源码构建
+
+```bash
+go build -o cloakgo .
+```
+
+### 4. 按示例准备配置文件
+
+复制 [config.example.json](config.example.json) 为 `config.json`：
+
+```bash
+cp config.example.json config.json
+```
+
+编辑 `config.json`，把 `browser_bin` 改为你本机实际的 Chromium/Chrome 路径，例如：
+- 系统 Chromium：`/usr/bin/chromium` 或 `/usr/bin/google-chrome`
+- Playwright Chromium：`~/.cache/ms-playwright/chromium-*/chrome-linux64/chrome`
+
+直连环境保持 `"proxy": ""` 与 `"relay_script": ""` 即可；如需走代理或本地中继，请参考 [README.md](README.md) 中的「方案 B」与字段说明。
+
+## 自检清单（逐项验证）
+
+以下命令假设当前目录为仓库根目录，配置文件为 `config.json`（若机器内存 ≤2GB，请串行执行，避免同时拉起多个 Chromium）：
+
+1. **build_clean**：从源码构建一次通过，无报错。
+   ```bash
+   go build -o cloakgo .
+   go test ./...
+   ```
+2. **fetch_example**：抓取 `https://example.com` 返回 `status: 200`、`partial: false` 且拿到正文。
+   ```bash
+   ./cloakgo fetch -config config.json https://example.com
+   ```
+3. **probe_webdriver**：查看 `probe` 输出的 `webdriver` 字段（stock Chromium 预期为 `true`，补丁 146 预期为 `false`；如实记录引擎类型）。
+   ```bash
+   ./cloakgo probe -config config.json
+   ```
+4. **fingerprint_selfcheck**：核对 `probe` 输出的 `userAgent` / `platform` / `webgl` / `hardwareConcurrency` / `screen` / `window` 是否互相自洽；重点核对 `screen.width/height`、`screen.availWidth/availHeight` 与 `window.outerWidth/outerHeight` 对齐（默认 `1280x800`，且 `screen >= window`，`innerHeight <= outerHeight`）。
+5. **humantest_mouse**：运行 `humantest`，确认鼠标轨迹完成、末点命中 `target`、`clicks=1`。
+   ```bash
+   ./cloakgo humantest -config config.json
+   ```
+6. **humantest_type**：同一次 `humantest` 输出中，`type(exact)` 的 `match=true`；记录 `key gaps(ms)` 中位数与 `rollovers` 次数。
+7. **real_target**：抓取真实公开页（如 `https://polymarket.com`、`https://en.wikipedia.org/wiki/Go_(programming_language)`），验证在 `navigate_timeout_sec` 内返回 `status`、`title`、正文及 `partial` 标记（即使遇到慢速第三方资源导致 `load` 超时，也应返回 `partial: true` 与已渲染内容，而非零输出退出）。
+   ```bash
+   ./cloakgo fetch -config config.json https://en.wikipedia.org/wiki/Go_\(programming_language\)
+   ./cloakgo fetch -config config.json https://polymarket.com
+   ```
+8. **docs_clarity**：确认仅凭 [README.md](README.md)、[config.example.json](config.example.json) 与本文件即可独立完成全部准备与自检步骤，无需读源码猜默认值。

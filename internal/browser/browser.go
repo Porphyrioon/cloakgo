@@ -150,8 +150,11 @@ type Session struct {
 // Launch starts the configured binary with the fingerprint flag set
 // assembled per the report's spec, and connects rod to it.
 func Launch(cfg *config.Config) (*Session, error) {
+	if cfg.BrowserBin == "" {
+		return nil, fmt.Errorf("未找到浏览器，请在 config 里设置 browser_bin（参考 config.example.json）或传入 -bin <path>，示例路径：/usr/bin/chromium、/usr/bin/google-chrome 或 ~/.cache/ms-playwright/chromium-*/chrome-linux64/chrome")
+	}
 	if _, err := os.Stat(cfg.BrowserBin); err != nil {
-		return nil, fmt.Errorf("browser binary: %w", err)
+		return nil, fmt.Errorf("未找到浏览器 %q，请在 config 里设置 browser_bin（参考 config.example.json）或传入 -bin <path>，示例路径：/usr/bin/chromium、/usr/bin/google-chrome 或 ~/.cache/ms-playwright/chromium-*/chrome-linux64/chrome (%w)", cfg.BrowserBin, err)
 	}
 	seed, err := ResolveSeed(cfg)
 	if err != nil {
