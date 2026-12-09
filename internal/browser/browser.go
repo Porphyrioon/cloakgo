@@ -9,12 +9,16 @@
 package browser
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/go-rod/rod"
@@ -135,10 +139,11 @@ func writeSynced(path string, content []byte) error {
 
 // Session is one launched browser plus its working page.
 type Session struct {
-	Cfg     *config.Config
-	Seed    int
-	Browser *rod.Browser
-	Page    *rod.Page
+	Cfg      *config.Config
+	Seed     int
+	Browser  *rod.Browser
+	Page     *rod.Page
+	launcher *launcher.Launcher
 }
 
 // Launch starts the configured binary with the fingerprint flag set
@@ -162,6 +167,11 @@ func Launch(cfg *config.Config) (*Session, error) {
 		Delete("enable-unsafe-swiftshader").
 		Set("no-sandbox").
 		Set("disable-dev-shm-usage").
+		// On headless Linux with DBUS_SESSION_BUS_ADDRESS set and no
+		// unlocked keyring, Chromium's os_crypt blocks the first
+		// navigation for 25s waiting for D-Bus org.freedesktop.secrets.
+		// Counterpart to rod's macOS-only --use-mock-keychain flag.
+		Set("password-store", "basic").
 		Set("ignore-certificate-errors").
 		Set("fingerprint", strconv.Itoa(seed)).
 		Set("fingerprint-platform", cfg.Platform)
@@ -190,15 +200,30 @@ func Launch(cfg *config.Config) (*Session, error) {
 	// that fight the binary's seed-derived identity (report §2.3.4/5).
 	b := rod.New().ControlURL(controlURL).NoDefaultDevice()
 	if err := b.Connect(); err != nil {
+		l.Kill()
 		return nil, fmt.Errorf("connect rod: %w", err)
 	}
-	return &Session{Cfg: cfg, Seed: seed, Browser: b}, nil
+	return &Session{Cfg: cfg, Seed: seed, Browser: b, launcher: l}, nil
 }
 
-// Close shuts the browser down.
+// Close shuts the browser down and waits briefly for the Chromium
+// process to exit so consecutive runs sharing ProfileDir do not race
+// on SingletonLock.
 func (s *Session) Close() {
 	if s.Browser != nil {
 		_ = s.Browser.Close()
+	}
+	if s.launcher != nil {
+		if pid := s.launcher.PID(); pid > 0 {
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				if err := syscall.Kill(pid, 0); err != nil {
+					return
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+			s.launcher.Kill()
+		}
 	}
 }
 
@@ -212,23 +237,165 @@ func (s *Session) NewPage() (*rod.Page, error) {
 	return page, nil
 }
 
+const (
+	defaultNavigateTimeout = 60 * time.Second
+	settleIdleWindow       = 500 * time.Millisecond
+	settleMaxDuration      = 2 * time.Second
+	extractTimeout         = 5 * time.Second
+	stopLoadingTimeout     = 2 * time.Second
+)
+
+type navOutcome struct {
+	Status        int
+	Partial       bool
+	PartialReason string
+}
+
+func (s *Session) navigateTimeout() time.Duration {
+	if s.Cfg != nil && s.Cfg.NavigateTimeoutSec > 0 {
+		return time.Duration(s.Cfg.NavigateTimeoutSec) * time.Second
+	}
+	return defaultNavigateTimeout
+}
+
+// navigate drives Page.navigate with pre-registered CDP lifecycle and
+// main-frame response listeners, bounded wait budgets, and graceful
+// partial-result degradation if window.load does not fire before the
+// configured timeout.
+func (s *Session) navigate(url string) (*navOutcome, error) {
+	timeout := s.navigateTimeout()
+	deadline := time.Now().Add(timeout)
+	navCtx, navCancel := context.WithDeadline(context.Background(), deadline)
+	defer navCancel()
+
+	// about:blank is already loaded on a freshly created page and may
+	// not emit a fresh load event.
+	if url == "" || url == "about:blank" {
+		if err := s.Page.Context(navCtx).Navigate("about:blank"); err != nil {
+			return nil, err
+		}
+		return &navOutcome{}, nil
+	}
+
+	var (
+		mu         sync.Mutex
+		mainStatus int
+		domReady   = make(chan struct{})
+		loadDone   = make(chan struct{})
+		domOnce    sync.Once
+		loadOnce   sync.Once
+	)
+
+	evPage, evCancel := s.Page.Context(navCtx).WithCancel()
+	waitEvents := evPage.EachEvent(
+		func(e *proto.NetworkResponseReceived) {
+			if e.FrameID == s.Page.FrameID && e.Type == proto.NetworkResourceTypeDocument {
+				mu.Lock()
+				mainStatus = e.Response.Status
+				mu.Unlock()
+			}
+		},
+		func(_ *proto.PageDomContentEventFired) {
+			domOnce.Do(func() { close(domReady) })
+		},
+		func(_ *proto.PageLoadEventFired) {
+			loadOnce.Do(func() { close(loadDone) })
+		},
+	)
+	evDone := make(chan struct{})
+	go func() {
+		defer close(evDone)
+		waitEvents()
+	}()
+	stopEvents := func() {
+		evCancel()
+		<-evDone
+	}
+
+	navErr := s.Page.Context(navCtx).Navigate(url)
+	if navErr != nil {
+		stopEvents()
+		if !errors.Is(navErr, context.DeadlineExceeded) {
+			return nil, navErr
+		}
+		_ = s.Page.Timeout(stopLoadingTimeout).StopLoading()
+		mu.Lock()
+		st := mainStatus
+		mu.Unlock()
+		return &navOutcome{
+			Status:        st,
+			Partial:       true,
+			PartialReason: "navigate timeout",
+		}, nil
+	}
+
+	var partial bool
+	var partialReason string
+	select {
+	case <-loadDone:
+	case <-navCtx.Done():
+		partial = true
+		select {
+		case <-domReady:
+			partialReason = "load timeout (DOMContentLoaded reached)"
+		default:
+			partialReason = "load timeout (before DOMContentLoaded)"
+		}
+	}
+
+	stopEvents()
+
+	mu.Lock()
+	st := mainStatus
+	mu.Unlock()
+
+	if partial {
+		// Stop pending subresources so subsequent JS evaluation does
+		// not contend with a hung main thread.
+		_ = s.Page.Timeout(stopLoadingTimeout).StopLoading()
+		return &navOutcome{
+			Status:        st,
+			Partial:       true,
+			PartialReason: partialReason,
+		}, nil
+	}
+
+	// Short, strictly bounded post-load settle for SPA hydration.
+	// Unlike rod's WaitStable (which runs zero-diff DOM snapshots for
+	// the entire remaining navigation timeout), this caps settle at
+	// settleMaxDuration and excludes WebSocket/EventSource/media/image.
+	if rem := time.Until(deadline); rem > 100*time.Millisecond {
+		settleBudget := settleMaxDuration
+		if rem < settleBudget {
+			settleBudget = rem
+		}
+		settlePage := s.Page.Timeout(settleBudget)
+		settlePage.WaitRequestIdle(settleIdleWindow, nil, nil, nil)()
+	}
+
+	return &navOutcome{Status: st}, nil
+}
+
 // Navigate loads url in the working page and waits for load + a short
-// settle so innerText reflects the rendered page.
+// bounded settle so innerText reflects the rendered page.
 func (s *Session) Navigate(url string) error {
-	page := s.Page.Timeout(time.Duration(s.Cfg.NavigateTimeoutSec) * time.Second)
-	if err := page.Navigate(url); err != nil {
+	out, err := s.navigate(url)
+	if err != nil {
 		return err
 	}
-	if err := page.WaitLoad(); err != nil {
-		return err
+	if out.Partial {
+		return fmt.Errorf("%s: %w", out.PartialReason, context.DeadlineExceeded)
 	}
-	_ = page.WaitStable(500 * time.Millisecond)
 	return nil
 }
 
 // EvalStr evaluates a JS expression and returns its string value.
 func (s *Session) EvalStr(js string) (string, error) {
-	res, err := s.Page.Eval(js)
+	return evalStr(s.Page, js)
+}
+
+func evalStr(page *rod.Page, js string) (string, error) {
+	res, err := page.Eval(js)
 	if err != nil {
 		return "", err
 	}
@@ -238,7 +405,11 @@ func (s *Session) EvalStr(js string) (string, error) {
 // Status returns the main-frame navigation response status
 // (PerformanceNavigationTiming.responseStatus), 0 when unavailable.
 func (s *Session) Status() int {
-	res, err := s.Page.Eval(`() => {
+	return statusFromPage(s.Page)
+}
+
+func statusFromPage(page *rod.Page) int {
+	res, err := page.Eval(`() => {
 		const e = performance.getEntriesByType('navigation')[0];
 		return e ? (e.responseStatus || 0) : 0;
 	}`)
@@ -248,34 +419,50 @@ func (s *Session) Status() int {
 	return res.Value.Int()
 }
 
-// FetchResult mirrors cfetch.py's printed output fields.
+// FetchResult mirrors cfetch.py's printed output fields, plus Partial /
+// PartialReason when navigation hit its timeout before full load.
 type FetchResult struct {
-	Status    int
-	Title     string
-	Webdriver bool
-	UA        string
-	Text      string
-	HTML      string
+	Status        int
+	Title         string
+	Webdriver     bool
+	UA            string
+	Text          string
+	HTML          string
+	Partial       bool
+	PartialReason string
 }
 
 // Fetch navigates and reads back the page the way cfetch.py does.
+// When full load does not finish within NavigateTimeoutSec, it stops
+// loading and extracts whatever status/title/DOM content is already
+// available, marking Partial=true instead of failing with zero output.
 func (s *Session) Fetch(url string, wantHTML bool) (*FetchResult, error) {
 	if _, err := s.NewPage(); err != nil {
 		return nil, err
 	}
-	if err := s.Navigate(url); err != nil {
+	out, err := s.navigate(url)
+	if err != nil {
 		return nil, err
 	}
-	r := &FetchResult{Status: s.Status()}
-	r.Title, _ = s.EvalStr(`() => document.title`)
-	if v, err := s.Page.Eval(`() => navigator.webdriver === true`); err == nil {
+	readPage := s.Page.Timeout(extractTimeout)
+	status := out.Status
+	if status == 0 {
+		status = statusFromPage(readPage)
+	}
+	r := &FetchResult{
+		Status:        status,
+		Partial:       out.Partial,
+		PartialReason: out.PartialReason,
+	}
+	r.Title, _ = evalStr(readPage, `() => document.title`)
+	if v, err := readPage.Eval(`() => navigator.webdriver === true`); err == nil {
 		r.Webdriver = v.Value.Bool()
 	}
-	r.UA, _ = s.EvalStr(`() => navigator.userAgent`)
-	text, _ := s.EvalStr(`() => document.body ? document.body.innerText : ''`)
+	r.UA, _ = evalStr(readPage, `() => navigator.userAgent`)
+	text, _ := evalStr(readPage, `() => document.body ? document.body.innerText : ''`)
 	r.Text = strings.Join(strings.Fields(text), " ")
 	if wantHTML {
-		r.HTML, _ = s.EvalStr(`() => document.documentElement.outerHTML`)
+		r.HTML, _ = evalStr(readPage, `() => document.documentElement ? document.documentElement.outerHTML : ''`)
 	}
 	return r, nil
 }
