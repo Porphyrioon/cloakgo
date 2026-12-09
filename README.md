@@ -1,5 +1,13 @@
 # cloakgo
 
+## 来源 / Origin
+
+本项目衍生自 [CloakHQ/CloakBrowser](https://github.com/CloakHQ/CloakBrowser)（包装层代码 MIT 授权）：
+拟人引擎算法与指纹档案规格由其 `human/` 等源码对译移植，详见 [ATTRIBUTION.md](ATTRIBUTION.md)。
+CloakBrowser 的 Chromium 二进制为闭源专有（其 BINARY-LICENSE），**不在本仓库内、亦不随本项目分发**；
+cloakgo 可驱动任意 Chromium/Chrome 二进制。
+
+
 情报层 Go 抓取控制器（一期）。定位是控制器不是浏览器本体：拉起可换的
 Chromium 引擎、按种子整套派生指纹身份、执行拟人抓取。一期驱动
 CloakBrowser 免密钥版 Chromium 146 二进制（58 个指纹补丁，内部自用，
