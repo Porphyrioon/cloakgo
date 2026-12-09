@@ -1,0 +1,351 @@
+// Package browser launches the configured Chromium binary and drives
+// it over CDP with go-rod.
+//
+// Fingerprint discipline (borrowing report §2): the seed derives the
+// whole identity inside the patched binary, so the controller only
+// ever passes --fingerprint=<seed> as a whole and never hand-tunes
+// single fingerprint values; timezone and locale go through launch
+// flags and the process env (TZ), never through CDP Emulation.
+package browser
+
+import (
+	"fmt"
+	"math/rand"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/go-rod/rod"
+	"github.com/go-rod/rod/lib/launcher"
+	"github.com/go-rod/rod/lib/proto"
+
+	"cloakgo/internal/config"
+)
+
+// Seed bounds, identical to the CloakBrowser wrappers (config.py).
+const (
+	seedMin = 10000
+	seedMax = 99999
+)
+
+// seedFile is the profile-pinned seed file (same name/format as the
+// CloakBrowser wrappers, so a profile keeps its identity either way).
+const seedFile = ".cloakbrowser-seed"
+
+// ResolveSeed returns the launch seed: an explicit config seed wins;
+// otherwise the profile seed file is read, or created on first launch
+// (published via hard link so concurrent first launches converge on
+// one identity; a corrupt file is removed and regenerated loudly).
+func ResolveSeed(cfg *config.Config) (int, error) {
+	if cfg.Seed != 0 {
+		if cfg.Seed < seedMin || cfg.Seed > seedMax {
+			return 0, fmt.Errorf("seed %d out of range [%d, %d]", cfg.Seed, seedMin, seedMax)
+		}
+		return cfg.Seed, nil
+	}
+	if err := os.MkdirAll(cfg.ProfileDir, 0o755); err != nil {
+		return 0, err
+	}
+	path := filepath.Join(cfg.ProfileDir, seedFile)
+	if seed, ok, err := readSeedFile(path); err != nil {
+		return 0, err
+	} else if ok {
+		return seed, nil
+	}
+	seed := seedMin + rand.Intn(seedMax-seedMin+1)
+	content := []byte(strconv.Itoa(seed) + "\n")
+	tmp := filepath.Join(cfg.ProfileDir, fmt.Sprintf("%s.%d.tmp", seedFile, os.Getpid()))
+	if err := writeSynced(tmp, content); err != nil {
+		return 0, err
+	}
+	defer os.Remove(tmp)
+	if err := os.Link(tmp, path); err != nil {
+		// No hard links on this filesystem: exclusive create instead.
+		f, ferr := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if ferr != nil {
+			if os.IsExist(ferr) {
+				if s2, ok, rerr := readSeedFile(path); rerr == nil && ok {
+					return s2, nil
+				}
+			}
+			return 0, ferr
+		}
+		if _, werr := f.Write(content); werr != nil {
+			f.Close()
+			return 0, werr
+		}
+		if serr := f.Sync(); serr != nil {
+			f.Close()
+			return 0, serr
+		}
+		f.Close()
+		return seed, nil
+	}
+	// We published (or a concurrent launch did): read back the winner.
+	if s2, ok, err := readSeedFile(path); err != nil {
+		return 0, err
+	} else if ok {
+		return s2, nil
+	}
+	return seed, nil
+}
+
+func readSeedFile(path string) (int, bool, error) {
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	// An empty file may be a concurrent exclusive create in flight.
+	for i := 0; i < 20 && len(data) == 0; i++ {
+		time.Sleep(50 * time.Millisecond)
+		data, err = os.ReadFile(path)
+		if err != nil {
+			return 0, false, err
+		}
+	}
+	text := strings.TrimSpace(string(data))
+	if n, cerr := strconv.Atoi(text); cerr == nil && n >= seedMin && n <= seedMax {
+		return n, true, nil
+	}
+	fmt.Fprintf(os.Stderr, "cloakgo: corrupt fingerprint seed file %s (%q); generating a new seed\n", path, text)
+	_ = os.Remove(path)
+	return 0, false, nil
+}
+
+func writeSynced(path string, content []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(content); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+// Session is one launched browser plus its working page.
+type Session struct {
+	Cfg     *config.Config
+	Seed    int
+	Browser *rod.Browser
+	Page    *rod.Page
+}
+
+// Launch starts the configured binary with the fingerprint flag set
+// assembled per the report's spec, and connects rod to it.
+func Launch(cfg *config.Config) (*Session, error) {
+	if _, err := os.Stat(cfg.BrowserBin); err != nil {
+		return nil, fmt.Errorf("browser binary: %w", err)
+	}
+	seed, err := ResolveSeed(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("resolve seed: %w", err)
+	}
+	l := launcher.New().
+		Bin(cfg.BrowserBin).
+		Headless(cfg.Headless).
+		Leakless(false).
+		UserDataDir(cfg.ProfileDir).
+		// Source-level automation signals stay off (report §2.3.8):
+		// rod adds --enable-automation by default, the wrapper strips it.
+		Delete("enable-automation").
+		Delete("enable-unsafe-swiftshader").
+		Set("no-sandbox").
+		Set("disable-dev-shm-usage").
+		Set("ignore-certificate-errors").
+		Set("fingerprint", strconv.Itoa(seed)).
+		Set("fingerprint-platform", cfg.Platform)
+	if cfg.WindowSize != "" {
+		l.Set("window-size", cfg.WindowSize)
+	}
+	if cfg.Proxy != "" {
+		l.Proxy(cfg.Proxy)
+	}
+	if cfg.Timezone != "" {
+		// Flags + process env only; never Emulation.setTimezoneOverride.
+		l.Set("fingerprint-timezone", cfg.Timezone)
+		l.Env(append(os.Environ(), "TZ="+cfg.Timezone)...)
+	}
+	if cfg.Locale != "" {
+		l.Set("lang", cfg.Locale)
+		l.Set("fingerprint-locale", cfg.Locale)
+	}
+	controlURL, err := l.Launch()
+	if err != nil {
+		return nil, fmt.Errorf("launch browser: %w", err)
+	}
+	// NoDefaultDevice is load-bearing: rod otherwise emulates its
+	// "LaptopWithMDPIScreen" on every new page — a CDP UA override
+	// (Macintosh/Chrome 114), viewport emulation and touch emulation
+	// that fight the binary's seed-derived identity (report §2.3.4/5).
+	b := rod.New().ControlURL(controlURL).NoDefaultDevice()
+	if err := b.Connect(); err != nil {
+		return nil, fmt.Errorf("connect rod: %w", err)
+	}
+	return &Session{Cfg: cfg, Seed: seed, Browser: b}, nil
+}
+
+// Close shuts the browser down.
+func (s *Session) Close() {
+	if s.Browser != nil {
+		_ = s.Browser.Close()
+	}
+}
+
+// NewPage opens a fresh page and makes it the working page.
+func (s *Session) NewPage() (*rod.Page, error) {
+	page, err := s.Browser.Page(proto.TargetCreateTarget{URL: "about:blank"})
+	if err != nil {
+		return nil, err
+	}
+	s.Page = page
+	return page, nil
+}
+
+// Navigate loads url in the working page and waits for load + a short
+// settle so innerText reflects the rendered page.
+func (s *Session) Navigate(url string) error {
+	page := s.Page.Timeout(time.Duration(s.Cfg.NavigateTimeoutSec) * time.Second)
+	if err := page.Navigate(url); err != nil {
+		return err
+	}
+	if err := page.WaitLoad(); err != nil {
+		return err
+	}
+	_ = page.WaitStable(500 * time.Millisecond)
+	return nil
+}
+
+// EvalStr evaluates a JS expression and returns its string value.
+func (s *Session) EvalStr(js string) (string, error) {
+	res, err := s.Page.Eval(js)
+	if err != nil {
+		return "", err
+	}
+	return res.Value.Str(), nil
+}
+
+// Status returns the main-frame navigation response status
+// (PerformanceNavigationTiming.responseStatus), 0 when unavailable.
+func (s *Session) Status() int {
+	res, err := s.Page.Eval(`() => {
+		const e = performance.getEntriesByType('navigation')[0];
+		return e ? (e.responseStatus || 0) : 0;
+	}`)
+	if err != nil {
+		return 0
+	}
+	return res.Value.Int()
+}
+
+// FetchResult mirrors cfetch.py's printed output fields.
+type FetchResult struct {
+	Status    int
+	Title     string
+	Webdriver bool
+	UA        string
+	Text      string
+	HTML      string
+}
+
+// Fetch navigates and reads back the page the way cfetch.py does.
+func (s *Session) Fetch(url string, wantHTML bool) (*FetchResult, error) {
+	if _, err := s.NewPage(); err != nil {
+		return nil, err
+	}
+	if err := s.Navigate(url); err != nil {
+		return nil, err
+	}
+	r := &FetchResult{Status: s.Status()}
+	r.Title, _ = s.EvalStr(`() => document.title`)
+	if v, err := s.Page.Eval(`() => navigator.webdriver === true`); err == nil {
+		r.Webdriver = v.Value.Bool()
+	}
+	r.UA, _ = s.EvalStr(`() => navigator.userAgent`)
+	text, _ := s.EvalStr(`() => document.body ? document.body.innerText : ''`)
+	r.Text = strings.Join(strings.Fields(text), " ")
+	if wantHTML {
+		r.HTML, _ = s.EvalStr(`() => document.documentElement.outerHTML`)
+	}
+	return r, nil
+}
+
+// --- human engine sinks (CDP Input.dispatch* via rod proto) ---
+
+// Mouse adapts a rod page to human.MouseSink. It tracks the current
+// cursor position because rod's proto marshals X/Y unconditionally —
+// a press sent without coordinates would land on (0, 0).
+type Mouse struct {
+	Page *rod.Page
+	X, Y float64
+}
+
+// Move dispatches a mouseMoved event.
+func (m *Mouse) Move(x, y float64) error {
+	m.X, m.Y = x, y
+	return proto.InputDispatchMouseEvent{
+		Type: proto.InputDispatchMouseEventTypeMouseMoved, X: x, Y: y,
+	}.Call(m.Page)
+}
+
+// Down dispatches a left-button mousePressed event at the current spot.
+func (m *Mouse) Down() error {
+	return proto.InputDispatchMouseEvent{
+		Type: proto.InputDispatchMouseEventTypeMousePressed, X: m.X, Y: m.Y,
+		Button: proto.InputMouseButtonLeft, ClickCount: 1,
+	}.Call(m.Page)
+}
+
+// Up dispatches a left-button mouseReleased event.
+func (m *Mouse) Up() error {
+	return proto.InputDispatchMouseEvent{
+		Type: proto.InputDispatchMouseEventTypeMouseReleased, X: m.X, Y: m.Y,
+		Button: proto.InputMouseButtonLeft, ClickCount: 1,
+	}.Call(m.Page)
+}
+
+// Wheel dispatches a mouseWheel event (phase 2 physics; the raw event
+// exists so the interface is complete).
+func (m *Mouse) Wheel(deltaX, deltaY float64) error {
+	return proto.InputDispatchMouseEvent{
+		Type: proto.InputDispatchMouseEventTypeMouseWheel, X: m.X, Y: m.Y,
+		DeltaX: deltaX, DeltaY: deltaY,
+	}.Call(m.Page)
+}
+
+// Keyboard adapts a rod page to human.KeySink.
+type Keyboard struct{ Page *rod.Page }
+
+// DispatchKey sends one Input.dispatchKeyEvent. text is attached on
+// keyDown only, mirroring the Python engine's CDP path.
+func (k Keyboard) DispatchKey(down bool, key, code string, vk int, text string, modifiers int) error {
+	t := proto.InputDispatchKeyEventTypeKeyUp
+	e := &proto.InputDispatchKeyEvent{
+		Key: key, Code: code,
+		WindowsVirtualKeyCode: vk, NativeVirtualKeyCode: vk,
+		Modifiers: modifiers,
+	}
+	if down {
+		e.Type = proto.InputDispatchKeyEventTypeKeyDown
+		e.Text = text
+		e.UnmodifiedText = text
+	} else {
+		e.Type = t
+	}
+	return e.Call(k.Page)
+}
+
+// InsertText sends Input.insertText (non-ASCII path).
+func (k Keyboard) InsertText(text string) error {
+	return proto.InputInsertText{Text: text}.Call(k.Page)
+}
