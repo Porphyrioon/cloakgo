@@ -37,13 +37,13 @@ cloakgo humantest              # 拟人引擎自检（本地埋点页：轨迹�
 
 ## 配置（Config）
 
-默认配置为**可移植直连口径**（`proxy`、`relay_script` 默认为空）；`browser_bin` 默认探测 `~/.cloakbrowser/chromium-146.0.7680.177.5/chrome`，若本机不存在该文件，启动时会报错提示在 config 中设置 `browser_bin`（或通过 `-bin` 覆盖）。
+默认配置为**可移植直连口径**（`proxy`、`relay_script` 默认为空）；`browser_bin` 默认先自动探测本机已安装的 `~/.cloakbrowser/chromium-*/chrome`，若均不存在则按架构回退到对应版本路径（`linux/amd64` 为 `~/.cloakbrowser/chromium-146.0.7680.177.5/chrome`，`linux/arm64` 为 `~/.cloakbrowser/chromium-146.0.7680.177.4/chrome`——因上游 `chromium-v146.0.7680.177.5` 仅发布 `linux-x64` / `windows-x64` 资产，无 `linux-arm64`），启动时若文件不存在会报错提示在 config 中设置 `browser_bin`（或通过 `-bin` 覆盖）。
 
 仓库根目录提供了可直接复制使用的 [config.example.json](config.example.json)。以下给出两套常见配置写法：
 
 ### 方案 A：Stock Chromium + 直连（推荐干净环境）
 
-适用于系统 Chromium、Google Chrome 或 Playwright 下载的 Chromium（如 `~/.cache/ms-playwright/chromium-*/chrome-linux64/chrome`）：
+适用于系统 Chromium、Google Chrome 或 Playwright 下载的 Chromium（如 `~/.cache/ms-playwright/chromium-*/chrome-linux*/chrome`）：
 
 ```json
 {
@@ -64,7 +64,7 @@ cloakgo humantest              # 拟人引擎自检（本地埋点页：轨迹�
 
 ### 方案 B：CloakBrowser 补丁 146 + 本地出口中继
 
-适用于本机装有 CloakBrowser 146 补丁二进制且出口需要走本地 CONNECT 中继的环境：
+适用于本机装有 CloakBrowser 146 补丁二进制且出口需要走本地 CONNECT 中继的环境。注意上游 release `chromium-v146.0.7680.177.5` 不含 `linux-arm64` 资产，**`linux/arm64` 请使用 `.177.4`**（`chromium-v146.0.7680.177.4`，含 `cloakbrowser-linux-arm64.tar.gz`）：
 
 ```json
 {
@@ -83,12 +83,14 @@ cloakgo humantest              # 拟人引擎自检（本地埋点页：轨迹�
 }
 ```
 
+- `linux/arm64` 上请将 `browser_bin` 设为 `"~/.cloakbrowser/chromium-146.0.7680.177.4/chrome"`（直连环境则将 `proxy`/`relay_script` 保持 `""`）。
+
 ### 字段说明
 
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `browser_bin` | string | `~/.cloakbrowser/chromium-146.0.7680.177.5/chrome` | Chromium/Chrome 可执行文件路径（支持 `~/` 展开），可用 `-bin` 临时覆盖 |
-| `profile_dir` | string | `~/.cloakgo/profile` | 持久化用户档案目录；指纹种子固定写入其中的 `.cloakbrowser-seed` |
+| `browser_bin` | string | 自动探测 `~/.cloakbrowser/chromium-*/chrome`；无则 `amd64` 为 `...177.5/chrome`、`arm64` 为 `...177.4/chrome` | Chromium/Chrome 可执行文件路径（支持 `~/` 展开），可用 `-bin` 临时覆盖 |
+| `profile_dir` | string | `~/.cloakgo/profile` | 持久化用户档案目录；指纹种子固定写入其中的 `.cloakbrowser-seed`。**注意：Chromium 档案跨大版本不通用**（例如 131 与 146/157 共用同一 `profile_dir` 会触发 `connect rod: EOF`），切换引擎大版本请使用独立目录 |
 | `proxy` | string | `""`（直连） | 传给 `--proxy-server` 的代理 URL；留空表示直连 |
 | `relay_script` | string | `""`（关闭） | 可选本地中继脚本路径；仅当 `proxy` 指向本机 `127.0.0.1`/`localhost` 且端口未监听时自动拉起 |
 | `headless` | bool | `true` | 是否以无头模式运行浏览器 |
@@ -96,7 +98,7 @@ cloakgo humantest              # 拟人引擎自检（本地埋点页：轨迹�
 | `seed` | int | `0` | 传给补丁引擎的 `--fingerprint=<seed>`；`0` 表示沿用或首次生成档案目录内的随机种子（`10000..99999`） |
 | `timezone` | string | `""` | IANA 时区名（如 `"America/New_York"`）；仅通过 `--fingerprint-timezone` 与进程 `TZ` 环境变量传递，不用 CDP Emulation |
 | `locale` | string | `""` | 语言区域（如 `"en-US"`）；通过 `--lang` 与 `--fingerprint-locale` 传递 |
-| `window_size` | string | `"1280,800"` | 窗口尺寸（`W,H` 或 `WxH`）；无头模式下同步通过 `--screen-info={WxH}` 将虚拟屏幕对齐为 `screen == window.outer`（防止 stock 无头引擎默认 `800x600` 导致 `screen < window`） |
+| `window_size` | string | `"1280,800"` | 窗口尺寸（`W,H` 或 `WxH`）；stock 无头引擎通过 `--screen-info={WxH}` 将虚拟屏幕对齐为 `screen == window.outer`，CloakBrowser 146 补丁引擎则由种子派生屏幕（`screen >= window.outer`） |
 | `human_preset` | string | `"default"` | 拟人引擎参数预设：`"default"` 或 `"careful"` |
 | `navigate_timeout_sec` | int | `60` | 单次页面导航与等待 `load` 的超时上限（秒）；超时后 `fetch` 会停止加载并回吐部分结果 |
 
@@ -109,10 +111,12 @@ cloakgo humantest              # 拟人引擎自检（本地埋点页：轨迹�
   绝不手调单项指纹值。
 - 时区/语言只走启动旗标（`--fingerprint-timezone`/`--lang`/
   `--fingerprint-locale`）与进程 env `TZ`，绝不用 CDP Emulation。
-- 无头屏幕尺寸由 `window_size` 派生，优先经启动旗标 `--screen-info={WxH}` 对齐，
+- 无头屏幕尺寸由 `window_size` 派生：stock 引擎优先经启动旗标 `--screen-info={WxH}` 对齐，
   使 `screen.width/height` 与 `availWidth/availHeight` 对齐 `window.outerWidth/outerHeight`
   （`window.innerHeight <= window.outerHeight` 为浏览器工具栏高度差，属正常自洽）；
   仅在老版本 Chromium（不支持 `--screen-info` 且实测 `screen < window`）时才触发 CDP 兜底。
+  CloakBrowser 146 补丁引擎的 `--fingerprint=<seed>` 会派生真实桌面屏幕（如 `1920x1080` / `avail 1920x1032`），
+  覆盖 `--screen-info`，只要满足 `screen >= window.outer` 即保持其种子派生值不加 CDP 干预。
 - rod 必须 `NoDefaultDevice()`：rod 默认给每个新页面套
   LaptopWithMDPIScreen 模拟（UA 覆盖＋视口模拟＋触摸模拟），会与
   二进制的种子派生身份正面冲突。
