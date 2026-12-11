@@ -134,6 +134,10 @@ func cmdFetch(args []string) error {
 	}
 	fmt.Println("status:", r.Status)
 	fmt.Println("title:", r.Title)
+	fmt.Println("partial:", r.Partial)
+	if r.Partial && r.PartialReason != "" {
+		fmt.Println("partial_reason:", r.PartialReason)
+	}
 	fmt.Println("webdriver:", r.Webdriver)
 	fmt.Println("ua:", r.UA)
 	fmt.Println("seed:", sess.Seed)

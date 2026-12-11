@@ -25,9 +25,9 @@ type Config struct {
 	// Proxy is the --proxy-server value; empty disables the proxy.
 	Proxy string `json:"proxy"`
 	// RelayScript, when set and Proxy points at a dead local relay,
-	// is started detached to bring the relay up (this VM's egress quirk).
+	// is started detached to bring the relay up (optional).
 	RelayScript string `json:"relay_script"`
-	// RelayPort is parsed from Proxy when Proxy is a 127.0.0.1 URL.
+	// Headless controls whether Chromium runs in headless mode.
 	Headless bool `json:"headless"`
 	// Platform is the --fingerprint-platform persona ("windows"/"macos").
 	Platform string `json:"platform"`
@@ -48,14 +48,17 @@ type Config struct {
 	NavigateTimeoutSec int `json:"navigate_timeout_sec"`
 }
 
-// Default returns the phase-1 configuration for this VM.
+// Default returns a portable default configuration (direct egress,
+// no machine-specific relay script). BrowserBin defaults to the
+// conventional CloakBrowser probe path; override it in config JSON or
+// via -bin when using stock Chromium or another path.
 func Default() *Config {
 	home, _ := os.UserHomeDir()
 	return &Config{
 		BrowserBin:         filepath.Join(home, ".cloakbrowser", "chromium-146.0.7680.177.5", "chrome"),
 		ProfileDir:         filepath.Join(home, ".cloakgo", "profile"),
-		Proxy:              "http://127.0.0.1:18081",
-		RelayScript:        filepath.Join(home, "workspace", "tools", "scrapling", "egress_relay.py"),
+		Proxy:              "",
+		RelayScript:        "",
 		Headless:           true,
 		Platform:           "windows",
 		Seed:               0,

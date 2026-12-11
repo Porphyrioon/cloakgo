@@ -1,0 +1,14 @@
+{
+  "browser_bin": "/usr/bin/chromium",
+  "profile_dir": "~/.cloakgo/profile",
+  "proxy": "",
+  "relay_script": "",
+  "headless": true,
+  "platform": "windows",
+  "seed": 0,
+  "timezone": "",
+  "locale": "",
+  "window_size": "1280,800",
+  "human_preset": "default",
+  "navigate_timeout_sec": 60
+}
