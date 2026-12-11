@@ -79,7 +79,7 @@ cp config.example.json config.json
    ```bash
    ./cloakgo probe -config config.json
    ```
-4. **fingerprint_selfcheck**：核对 `probe` 输出的 `userAgent` / `platform` / `webgl` / `hardwareConcurrency` / `screen` / `window` 是否互相自洽；重点核对 `screen.width/height`、`screen.availWidth/availHeight` 与 `window.outerWidth/outerHeight` 对齐（默认 `1280x800`，且 `screen >= window`，`innerHeight <= outerHeight`）。
+4. **fingerprint_selfcheck**：核对 `probe` 输出的 `userAgent` / `platform` / `webgl` / `hardwareConcurrency` / `screen` / `window` 是否互相自洽；`window.outerWidth/outerHeight` 应等于配置 `window_size`（默认 `1280x800`），且 `screen >= window`、`innerHeight <= outerHeight`。其中 stock Chromium / CDP 路径下 `screen` 与 `avail` 应与 `window.outer` 对齐（`1280x800`）；CloakBrowser 146 补丁路径下 `screen` / `avail` 为种子派生桌面分辨率（如 `1920x1080` / `1920x1032`），会覆盖 `--screen-info`，属预期行为。
 5. **humantest_mouse**：运行 `humantest`，确认鼠标轨迹完成、末点命中 `target`、`clicks=1`。
    ```bash
    ./cloakgo humantest -config config.json
