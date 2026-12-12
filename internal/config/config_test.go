@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -46,5 +47,52 @@ func TestLoadExampleConfig(t *testing.T) {
 	}
 	if cfg.WindowSize != "1280,800" {
 		t.Errorf("example window_size = %q, want 1280,800", cfg.WindowSize)
+	}
+}
+
+func TestDefaultBrowserBinByArch(t *testing.T) {
+	home := t.TempDir()
+	cases := []struct {
+		goos, goarch string
+		want         string
+	}{
+		{"linux", "amd64", filepath.Join(home, ".cloakbrowser", "chromium-146.0.7680.177.5", "chrome")},
+		{"linux", "arm64", filepath.Join(home, ".cloakbrowser", "chromium-146.0.7680.177.4", "chrome")},
+		{"windows", "amd64", filepath.Join(home, ".cloakbrowser", "chromium-146.0.7680.177.5", "chrome.exe")},
+	}
+	for _, tc := range cases {
+		got := defaultBrowserBin(home, tc.goos, tc.goarch)
+		if got != tc.want {
+			t.Errorf("defaultBrowserBin(%s/%s) = %q, want %q", tc.goos, tc.goarch, got, tc.want)
+		}
+	}
+}
+
+func TestDefaultBrowserBinProbesInstalled(t *testing.T) {
+	home := t.TempDir()
+	armBin := filepath.Join(home, ".cloakbrowser", "chromium-146.0.7680.177.4", "chrome")
+	if err := os.MkdirAll(filepath.Dir(armBin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(armBin, []byte("stub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// When only .177.4 is installed, even amd64 probes and finds it.
+	if got := defaultBrowserBin(home, "linux", "amd64"); got != armBin {
+		t.Errorf("probed amd64 = %q, want %q", got, armBin)
+	}
+	if got := defaultBrowserBin(home, "linux", "arm64"); got != armBin {
+		t.Errorf("probed arm64 = %q, want %q", got, armBin)
+	}
+	// Numeric version comparison: .177.10 beats .177.4.
+	newerBin := filepath.Join(home, ".cloakbrowser", "chromium-146.0.7680.177.10", "chrome")
+	if err := os.MkdirAll(filepath.Dir(newerBin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(newerBin, []byte("stub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := defaultBrowserBin(home, "linux", "arm64"); got != newerBin {
+		t.Errorf("probed latest = %q, want %q", got, newerBin)
 	}
 }

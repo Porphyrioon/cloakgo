@@ -57,10 +57,14 @@ cp config.example.json config.json
 ```
 
 编辑 `config.json`，把 `browser_bin` 改为你本机实际的 Chromium/Chrome 路径，例如：
-- 系统 Chromium：`/usr/bin/chromium` 或 `/usr/bin/google-chrome`
-- Playwright Chromium：`~/.cache/ms-playwright/chromium-*/chrome-linux64/chrome`
+- 系统 Chromium / Chrome：`/usr/bin/chromium` 或 `/usr/bin/google-chrome`
+- Playwright Chromium：`~/.cache/ms-playwright/chromium-*/chrome-linux*/chrome`
+- CloakBrowser 146（按架构区分）：
+  - `linux/amd64`：`~/.cloakbrowser/chromium-146.0.7680.177.5/chrome`（`chromium-v146.0.7680.177.5`）
+  - `linux/arm64`：`~/.cloakbrowser/chromium-146.0.7680.177.4/chrome`（`chromium-v146.0.7680.177.4`，因 `.177.5` 无 `linux-arm64` 资产）
+  - 若留空/不传 `-config`，`Default()` 会自动探测 `~/.cloakbrowser/chromium-*/chrome` 并按架构回退到上述默认版本。
 
-直连环境保持 `"proxy": ""` 与 `"relay_script": ""` 即可；如需走代理或本地中继，请参考 [README.md](README.md) 中的「方案 B」与字段说明。
+直连环境保持 `"proxy": ""` 与 `"relay_script": ""` 即可；如需走代理或本地中继，请参考 [README.md](README.md) 中的「方案 B」与字段说明。另请注意：切换不同 Chromium 大版本（例如 131 与 146/157）时不要共用同一 `profile_dir`，否则可能出现 `connect rod: EOF`。
 
 ## 自检清单（逐项验证）
 
@@ -79,7 +83,7 @@ cp config.example.json config.json
    ```bash
    ./cloakgo probe -config config.json
    ```
-4. **fingerprint_selfcheck**：核对 `probe` 输出的 `userAgent` / `platform` / `webgl` / `hardwareConcurrency` / `screen` / `window` 是否互相自洽；重点核对 `screen.width/height`、`screen.availWidth/availHeight` 与 `window.outerWidth/outerHeight` 对齐（默认 `1280x800`，且 `screen >= window`，`innerHeight <= outerHeight`）。
+4. **fingerprint_selfcheck**：核对 `probe` 输出的 `userAgent` / `platform` / `webgl` / `hardwareConcurrency` / `screen` / `window` 是否互相自洽；`window.outerWidth/outerHeight` 应等于配置 `window_size`（默认 `1280x800`），且 `screen >= window`、`innerHeight <= outerHeight`。其中 stock Chromium / CDP 路径下 `screen` 与 `avail` 应与 `window.outer` 对齐（`1280x800`）；CloakBrowser 146 补丁路径下 `screen` / `avail` 为种子派生桌面分辨率（如 `1920x1080` / `1920x1032`），会覆盖 `--screen-info`，属预期行为。
 5. **humantest_mouse**：运行 `humantest`，确认鼠标轨迹完成、末点命中 `target`、`clicks=1`。
    ```bash
    ./cloakgo humantest -config config.json
